@@ -108,11 +108,9 @@ def web_lock_path() -> Path:
 def acquire_web_lock(timeout: float = 15.0, poll: float = 0.2):
     """Take the single-web-process lock for this runtime directory.
 
-    Session workers are adopted by exactly one web process, and startup also
-    sweeps scopes that no registry row claims. If two web processes did that at
-    the same time, each could stop scopes the other had just launched, so the
-    lock makes "one web process per runtime directory" an explicit invariant
-    instead of an assumption.
+    Session workers are adopted by exactly one web process per runtime
+    directory. This lock protects their connections, not the global systemd
+    unit namespace; a separate runtime directory may belong to another server.
 
     The wait covers a restart: the outgoing process keeps the lock until it
     exits. The returned handle must stay referenced for the process lifetime;

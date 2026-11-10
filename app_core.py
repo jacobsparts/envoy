@@ -34,7 +34,7 @@ import pyte
 # and session shutdown.
 PushCallback = Callable[[str, dict[str, object] | None], None]
 
-from cgroup_manager import SystemdScopeManager, sid_from_unit
+from cgroup_manager import SystemdScopeManager
 from tmp_tracker import TmpTracker
 from envoy_registry import (
     Registry,
@@ -1429,6 +1429,8 @@ class WorkerSession:
         self._control_lock = threading.Lock()
         self._control_ready = threading.Condition()
         self._exit_status_ready = threading.Event()
+        # A lost connection makes this handle unusable, not the worker dead.
+        self._control_ready_flag = threading.Event()
         self._pending_control: dict[int, dict[str, object] | None] = {}
         self._next_control_id = 1
         self._cleanup_lock = threading.Lock()
@@ -1453,6 +1455,7 @@ class WorkerSession:
         self._control_sock = connections["control"]
         self._input_sock = connections["input"]
         self._output_sock = connections["output"]
+        self._control_ready_flag.set()
         self._control_reader = threading.Thread(target=self._control_loop, daemon=True, name=f"worker-control-{sid}")
         self._output_reader = threading.Thread(target=self._output_loop, daemon=True, name=f"worker-output-{sid}")
         self._control_reader.start()
@@ -1726,6 +1729,12 @@ class WorkerSession:
             except (ConnectionError, OSError):
                 pass
         finally:
+            self._control_ready_flag.clear()
+            with self._lock:
+                self.alive = False
+                self._pending_ready.notify_all()
+                deliveries = self._collect_push_payloads_locked()
+            self._dispatch_push_notifications(deliveries)
             self._exit_status_ready.set()
             with self._control_ready:
                 for req_id in list(self._pending_control):
@@ -1736,13 +1745,20 @@ class WorkerSession:
     def _call_control(self, msg: dict[str, object], timeout: float = 30.0) -> dict[str, object]:
         with self._control_lock:
             with self._control_ready:
+                if not self._control_ready_flag.is_set():
+                    raise RuntimeError("worker disconnected")
                 req_id = self._next_control_id
                 self._next_control_id += 1
                 self._pending_control[req_id] = None
             msg = dict(msg)
             msg["id"] = req_id
             data = json.dumps(msg, separators=(",", ":")).encode("utf-8") + b"\n"
-            self._control_sock.sendall(data)
+            try:
+                self._control_sock.sendall(data)
+            except OSError:
+                with self._control_ready:
+                    self._pending_control.pop(req_id, None)
+                raise
         deadline = time.monotonic() + timeout
         with self._control_ready:
             while self._pending_control.get(req_id) is None:
@@ -1871,9 +1887,10 @@ class WorkerSession:
     def _close_sockets(self) -> None:
         for sock in (self._control_sock, self._input_sock, self._output_sock):
             try:
-                sock.close()
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+            sock.close()
 
     def detach(self) -> None:
         """Let go of a live worker without stopping it.
@@ -1899,9 +1916,7 @@ class EnvoyService:
         self._sessions: dict[str, WorkerSession] = {}
         self._extra_env = dict(extra_env) if extra_env else None
         self._lock = threading.Lock()
-        # One web process per runtime directory: adoption of live workers and
-        # the startup sweep of unregistered scopes are only safe if no second
-        # process is doing the same thing at the same time.
+        # One web process per runtime directory owns the worker connections.
         self._web_lock = acquire_web_lock()
         self._scope_manager = SystemdScopeManager()
         self._tmp_tracker = TmpTracker()
@@ -1943,51 +1958,18 @@ class EnvoyService:
                     adopted_row=row,
                 )
             except Exception as exc:
-                print(f"envoy: dropping session {sid} from the registry: {exc}", file=sys.stderr)
-                self._discard_registered_session(sid)
+                print(f"envoy: could not resume session {sid}: {exc}", file=sys.stderr)
+                self._scope_manager.unregister(sid)
+                if not self._scope_manager.scope_active(sid):
+                    self._discard_registered_session(sid)
                 continue
             with self._lock:
                 self._sessions[sid] = session
             resumed += 1
         if resumed:
             print(f"envoy: resumed {resumed} session(s) from a previous run")
-        self._reap_orphan_scopes(set(rows))
-
-    def _reap_orphan_scopes(self, registered: set[str]) -> None:
-        """Stop session units that no registry row accounts for.
-
-        A web process that dies between launching a worker and recording it
-        leaves a live scope with a live child that nothing will ever look at
-        again: no registry row means no adoption, and the cgroup reconciliation
-        thread only considers scopes this process registered. Startup is the one
-        moment where such debris can be told apart from a live session, and the
-        startup lock guarantees no other web process is mid-launch.
-        """
-        known = registered | set(self._sessions)
-        orphans = []
-        for unit in self._scope_manager.active_units():
-            sid = sid_from_unit(unit)
-            if sid is None or sid in known:
-                continue
-            orphans.append((sid, unit))
-        for sid, unit in orphans:
-            try:
-                self._scope_manager.stop_unit(unit)
-            except Exception as exc:
-                print(f"envoy: could not stop orphaned session unit {unit}: {exc}", file=sys.stderr)
-                continue
-            remove_socket_dir(sid)
-            try:
-                self._tmp_tracker.delete_session(sid)
-            except Exception:
-                pass
-            print(f"envoy: stopped orphaned session unit {unit}")
 
     def _discard_registered_session(self, sid: str) -> None:
-        try:
-            self._scope_manager.stop_session(sid)
-        except Exception:
-            pass
         self._scope_manager.unregister(sid)
         remove_socket_dir(sid)
         self._registry.remove(sid)
@@ -2026,7 +2008,9 @@ class EnvoyService:
                     dead.append(session)
         for session in dead:
             try:
-                session.cleanup()
+                session.detach()
+                if not self._scope_manager.scope_active(session.sid):
+                    self._discard_registered_session(session.sid)
             except Exception as exc:
                 print(f"envoy: failed to reap session {session.sid}: {exc}", file=sys.stderr)
 
@@ -2095,7 +2079,7 @@ class EnvoyService:
         if session_id:
             with self._lock:
                 session = self._sessions.get(session_id)
-            if not session or not session.alive:
+            if not session or not session.alive or self._session_is_stale(session):
                 raise ValueError("No active session")
             client_id = secrets.token_hex(8)
             eviction_deliveries = []
@@ -2357,6 +2341,8 @@ class EnvoyService:
         for s in sessions:
             if not s.alive:
                 continue
+            if self._session_is_stale(s):
+                continue
             if path is not None and path not in ("all", "*", "") and s.path != path:
                 continue
             result.append({
@@ -2376,6 +2362,18 @@ class EnvoyService:
             "sessions": result,
             "resources": {"memory": self._scope_manager.aggregate_stats()},
         }
+
+    @staticmethod
+    def _session_is_stale(s: WorkerSession) -> bool:
+        """True when a session cannot be attached to any more.
+
+        A session whose worker died without saying goodbye stays in the map
+        until the reaper notices, and a worker killed out from under us can
+        leave a session that still claims to be alive. Listing either would put
+        an entry in the session picker with no process or memory figures and no
+        way to attach, so the unit is checked as well as the flag.
+        """
+        return not s.scope_manager.scope_active(s.sid)
 
     def update_resource_limits(self, target: str, session_id: str = "",
                                memory_high: object = None, memory_max: object = None,

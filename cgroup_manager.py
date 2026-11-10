@@ -21,7 +21,6 @@ LEGACY_UNIT_SUFFIX = ".scope"
 # Bound on how long a child that ignores SIGTERM can delay the cgroup kill that
 # follows its worker's death.
 STOP_TIMEOUT_SECONDS = 10
-STALE_SCOPE_GRACE_SECONDS = 60
 SESSION_MEMORY_HIGH = 8 * 1024 ** 3
 SESSION_MEMORY_MAX = 12 * 1024 ** 3
 SESSION_SWAP_MAX = 1 * 1024 ** 3
@@ -51,8 +50,6 @@ class SystemdScopeManager:
         self.refresh_seconds = refresh_seconds
         self._lock = threading.Lock()
         self._cache: dict[str, dict[str, object]] = {}
-        self._ever_registered: set[str] = set()
-        self._registered_at: dict[str, float] = {}
         self._aggregate: dict[str, object] = self._unavailable()
         self._stop = threading.Event()
         self._validate_slice()
@@ -126,8 +123,8 @@ class SystemdScopeManager:
 
         The unit deliberately does NOT carry ``PartOf=envoy.service``: session
         workers outlive the web process, so stopping or restarting Envoy must
-        not stop them. Explicitly closed sessions, and units whose registry row
-        is gone, are stopped by the web process instead.
+        not stop them. Only explicitly closed sessions are stopped by the web
+        process; a missing registry row is not permission to stop a unit.
         """
         unit = self.unit_name(sid)
         account = pwd.getpwuid(os.getuid())
@@ -217,18 +214,6 @@ class SystemdScopeManager:
             if sid_from_unit(unit):
                 units.add(unit)
         return units
-
-    def reconcile_stale(self, live_sids: set[str]) -> None:
-        now = time.monotonic()
-        with self._lock:
-            stale_sids = {
-                sid for sid in self._ever_registered - live_sids
-                if now - self._registered_at.get(sid, now) >= STALE_SCOPE_GRACE_SECONDS
-            }
-        for sid in stale_sids:
-            unit = self.unit_name(sid)
-            if unit in self.active_units():
-                self._run(["sudo", "-n", "systemctl", "stop", unit], check=False)
 
     def signal_scope(self, sid: str, sig: signal.Signals) -> None:
         self._run([
@@ -410,13 +395,10 @@ class SystemdScopeManager:
             with self._lock:
                 live = set(self._cache)
             self.refresh(live)
-            self.reconcile_stale(live)
 
     def register(self, sid: str) -> None:
         with self._lock:
             self._cache[sid] = self._unavailable()
-            self._ever_registered.add(sid)
-            self._registered_at[sid] = time.monotonic()
         self.refresh(set(self.session_ids()))
 
     def unregister(self, sid: str) -> None:
@@ -497,14 +479,9 @@ class SystemdScopeManager:
         self._stop.set()
         self._thread.join(timeout=2)
 
-    def close(self, stop_scopes: bool = True) -> None:
-        """Stop the statistics thread, and by default stop every session unit.
-
-        Routine web restarts must not stop sessions: call ``stop_thread()`` (or
-        ``close(stop_scopes=False)``) instead, and let the worker keep running.
-        """
+    def close(self, stop_scopes: bool = False) -> None:
+        """Stop statistics; explicit teardown only stops this manager's sessions."""
         self.stop_thread()
-        if not stop_scopes:
-            return
-        for unit in self.active_units():
-            self._run(["sudo", "-n", "systemctl", "stop", unit], check=False)
+        if stop_scopes:
+            for sid in self.session_ids():
+                self.stop_session(sid)
