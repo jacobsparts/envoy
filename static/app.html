@@ -127,14 +127,30 @@
       <span>Google API Key</span>
       <input id="settings-google" type="password" autocomplete="off" spellcheck="false">
     </label>
-    <label class="settings-field" for="settings-groq">
-      <span>Groq API Key</span>
-      <input id="settings-groq" type="password" autocomplete="off" spellcheck="false">
-    </label>
     <label class="settings-field" for="settings-inworld">
-      <span>Inworld API Key</span>
+      <span>Inworld API Key (dictation)</span>
       <input id="settings-inworld" type="password" autocomplete="off" spellcheck="false">
     </label>
+    <p id="settings-tts-hint">Phonon generates speech on this server; its model is downloaded and cached on first use.</p>
+    <label class="settings-field" for="settings-phonon-voice">
+      <span>Phonon Voice (US English)</span>
+      <select id="settings-phonon-voice">
+        <option value="">Default (Juniper)</option>
+        <option value="Delia" title="Low, grounded and quick to the point, with a sincerity that keeps an apology honest.">Delia</option>
+        <option value="Easton" title="Punchy and close in, with crisp consonant attack that cuts through a music bed and pitch that lifts across each line.">Easton</option>
+        <option value="Everly" title="Rounded, soft-edged tone with gentle lift at the end of phrases and an easy, relaxed delivery.">Everly</option>
+        <option value="Hadley" title="Settled, even-toned and genuinely kind, with crisp consonants that hold up over a handset.">Hadley</option>
+        <option value="Harper" title="Modern, confident and friendly voice with a standard American accent.">Harper</option>
+        <option value="Juniper" title="Cheerful presence with real resonance under it, personable when the copy turns intimate and decisive on the final line.">Juniper</option>
+        <option value="Micah" title="Buoyant and high in energy, with a playful lift at the ends of phrases and clean attack that survives a loud mix.">Micah</option>
+        <option value="Miles" title="Resonant and decisive, with genuine dynamic range, dropping right down for one clause then driving back up.">Miles</option>
+        <option value="Preston" title="Trim, focused delivery with clean edges on every consonant and a steady, low-set core that carries through phone bandwidth.">Preston</option>
+        <option value="Russell" title="A high-energy American adult voice that pushes and encourages with the intensity of someone who genuinely believes in you.">Russell</option>
+        <option value="Trevor" title="Buoyant energy over a resonant mid-low core, phrases landing softly and consonants cutting through a handset.">Trevor</option>
+        <option value="Zoey" title="Playful, upbeat and Gen Z energy voice with a standard American accent. Perfect for engaging conversations!">Zoey</option>
+      </select>
+    </label>
+    <p><a href="https://huggingface.co/gradium/phonon-voices" target="_blank" rel="noopener noreferrer">Voice guide &amp; audio samples ↗</a> — voices download on first use.</p>
     <label class="settings-field" for="settings-upload-link">
       <span>Upload Link URL</span>
       <input id="settings-upload-link" type="text" autocomplete="off" spellcheck="false" placeholder="https://example.com/upload?session_id=">

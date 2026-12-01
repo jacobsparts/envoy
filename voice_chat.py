@@ -15,7 +15,7 @@ import logging
 import subprocess
 import tempfile
 import threading
-import requests
+
 from agent import Agent, CancelledError
 from env_config import load_app_env
 from terminal_session import reset_context_lookback
@@ -50,7 +50,6 @@ def convert_audio_to_ogg(audio_data, mime_type):
             os.unlink(out_path)
 
 
-GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 VOICE_SYSTEM_PROMPT = """\
 You are a voice assistant helping a user with their terminal session.
@@ -118,11 +117,6 @@ def require_voice_agent_env():
         raise RuntimeError("GOOGLE_API_KEY is required for voice/text agent features")
 
 
-def require_stt_env():
-    if not os.environ.get("INWORLD_API_KEY") and not os.environ.get("GROQ_API_KEY"):
-        raise RuntimeError("INWORLD_API_KEY (or GROQ_API_KEY) is required for dictation")
-
-
 def format_terminal_attachment(terminal_context: str) -> str:
     return f"[Attachment: terminal_output]\n{terminal_context or '(no new output)'}"
 
@@ -176,88 +170,7 @@ class VoiceChatAgent(Agent):
 
 
 
-def transcribe_audio(audio_data, mime_type):
-    """Transcribe audio bytes to text via Inworld STT (falling back to Groq if key is present)."""
-    require_stt_env()
-    inworld_key = os.environ.get("INWORLD_API_KEY")
-    if inworld_key:
-        return transcribe_audio_inworld(audio_data, mime_type)
-    groq_api_key = os.environ["GROQ_API_KEY"]
-    ext = {"audio/webm": "webm", "audio/mp4": "mp4",
-           "audio/ogg": "ogg", "audio/wav": "wav"}.get(mime_type, "webm")
-    resp = requests.post(
-        GROQ_STT_URL,
-        headers={"Authorization": f"Bearer {groq_api_key}"},
-        files={"file": (f"audio.{ext}", audio_data, mime_type)},
-        data={"model": "whisper-large-v3-turbo"},
-    )
-    resp.raise_for_status()
-    return resp.json()["text"]
-
 INWORLD_STT_URL = "wss://api.inworld.ai/stt/v1/transcribe:streamBidirectional"
-
-def transcribe_audio_inworld(audio_data, mime_type):
-    """Transcribe recorded audio file to text using Inworld STT streaming endpoint."""
-    import asyncio
-    import base64
-    import json
-    import websockets
-
-    # Convert audio_data to 16kHz 16-bit mono PCM via ffmpeg
-    with tempfile.NamedTemporaryFile(suffix=".audio", delete=False) as inp:
-        inp.write(audio_data)
-        inp_path = inp.name
-    try:
-        proc = subprocess.run(
-            ["ffmpeg", "-y", "-i", inp_path, "-f", "s16le", "-ac", "1", "-ar", "16000", "-"],
-            capture_output=True, check=True
-        )
-        pcm_data = proc.stdout
-    finally:
-        if os.path.exists(inp_path):
-            os.unlink(inp_path)
-
-    key = os.environ["INWORLD_API_KEY"]
-    auth = key if key.startswith("Basic ") else f"Basic {key}"
-
-    async def _stream():
-        final_transcripts = []
-        async with websockets.connect(INWORLD_STT_URL, additional_headers={"Authorization": auth}) as ws:
-            config = {
-                "transcribeConfig": {
-                    "modelId": "inworld/inworld-stt-1",
-                    "audioEncoding": "LINEAR16",
-                    "sampleRateHertz": 16000,
-                    "language": "en",
-                }
-            }
-            await ws.send(json.dumps(config))
-            chunk_size = 3200  # 100ms chunks
-            for i in range(0, len(pcm_data), chunk_size):
-                chunk = pcm_data[i:i + chunk_size]
-                b64 = base64.b64encode(chunk).decode("ascii")
-                await ws.send(json.dumps({"audioChunk": {"content": b64}}))
-                await asyncio.sleep(0.001)
-            await ws.send(json.dumps({"closeStream": {}}))
-
-            try:
-                while True:
-                    msg = await asyncio.wait_for(ws.recv(), timeout=3.0)
-                    try:
-                        data = json.loads(msg)
-                    except Exception:
-                        continue
-                    result = data.get("result", {})
-                    transcription = result.get("transcription", {})
-                    if transcription.get("isFinal"):
-                        text = transcription.get("transcript", "")
-                        if text:
-                            final_transcripts.append(text)
-            except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
-                pass
-        return " ".join(final_transcripts).strip()
-
-    return asyncio.run(_stream())
 
 def stream_transcribe_inworld(client_conn, key):
     """Stream bidirectional audio/text transcription between client WebSocket and Inworld STT."""
@@ -306,29 +219,39 @@ def stream_transcribe_inworld(client_conn, key):
 
             def read_client_blocking():
                 try:
-                    for msg in client_conn:
+                    while True:
+                        msg = client_conn.recv()
                         if isinstance(msg, bytes):
                             b64 = base64.b64encode(msg).decode("ascii")
                             asyncio.run_coroutine_threadsafe(
                                 inworld_ws.send(json.dumps({"audioChunk": {"content": b64}})),
                                 loop
                             ).result()
-                        elif isinstance(msg, str):
-                            try:
-                                d = json.loads(msg)
-                                action = d.get("action")
-                                if action == "stop":
-                                    # Graceful stop: tell Inworld stream is closed, wait for remaining results
-                                    asyncio.run_coroutine_threadsafe(
-                                        inworld_ws.send(json.dumps({"closeStream": {}})),
-                                        loop
-                                    ).result(timeout=2.0)
-                                    break
-                                elif action == "close":
-                                    # Immediate abort
-                                    break
-                            except Exception:
-                                pass
+                            continue
+                        if not isinstance(msg, str):
+                            continue
+                        try:
+                            data = json.loads(msg)
+                        except ValueError:
+                            continue
+                        action = data.get("action") or ("audio" if data.get("audio") else "")
+                        if action == "audio":
+                            chunk = data.get("audio")
+                            if isinstance(chunk, str) and chunk:
+                                b64 = base64.b64encode(base64.b64decode(chunk)).decode("ascii")
+                                asyncio.run_coroutine_threadsafe(
+                                    inworld_ws.send(json.dumps({"audioChunk": {"content": b64}})),
+                                    loop
+                                ).result()
+                        elif action == "stop":
+                            # Graceful stop: tell Inworld the stream ended, then drain final results.
+                            asyncio.run_coroutine_threadsafe(
+                                inworld_ws.send(json.dumps({"closeStream": {}})),
+                                loop
+                            ).result(timeout=2.0)
+                            break
+                        elif action == "close":
+                            break
                 except Exception:
                     pass
                 finally:

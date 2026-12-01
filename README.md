@@ -39,7 +39,7 @@ BrowserTransport             EnvoyService / PtyWorker
 Python backend
   ├── app_core.py       PTY session management, file uploads
   ├── voice_chat.py     Gemini agent with terminal tools
-  ├── speech.py         TTS synthesis with Inworld-first, Google fallback
+  ├── speech.py         Local Phonon streaming TTS
   ├── agent.py          Gemini tool-calling runtime
   └── env_config.py     API key management
 ```
@@ -63,10 +63,48 @@ Voice and agent features require API keys. Set them as environment variables, in
 | Key | Required for |
 |-----|-------------|
 | `GOOGLE_API_KEY` | Voice & text agent (Gemini) |
-| `GROQ_API_KEY` | Dictation (Whisper) |
-| `INWORLD_API_KEY` | Spoken agent responses (TTS, preferred when set) |
+| `INWORLD_API_KEY` | Dictation (STT) only |
 
-Spoken responses use Inworld TTS when `INWORLD_API_KEY` is set; otherwise they fall back to Google TTS via `GOOGLE_API_KEY`.
+All spoken responses use local Phonon TTS. No API key is needed for speech generation.
+
+### Local server-side TTS (Phonon)
+
+Install the Python speech runtime:
+
+```bash
+uv pip install --python .venv/bin/python ptts==0.4.0
+```
+
+Phonon is the only TTS backend and streams raw PCM to the browser. There is no
+engine selector or cloud TTS fallback.
+
+Phonon runs on the server CPU, not in the browser. The English Phonon 31m q8
+model is downloaded from Hugging Face and cached on the server on first use;
+subsequent requests reuse the loaded model. No browser inference libraries,
+model downloads, CDN assets, or TTS API keys are needed. Agent features still
+need their existing API keys.
+
+`PHONON_VOICE` picks the voice (default `Juniper`); any name from the Phonon
+voice catalog works — 100+ English voices such as `Harper`, `Zoey`, `Easton` —
+and `PHONON_TTS_MODEL` overrides the model. Voices are fetched on first use
+(~1 s, then cached in the model), and the configured voice is warmed up when the
+model loads, so switching tabs mid-reply never stalls. A `/ws/tts` request may
+also send its own `voice`, which overrides the setting for that utterance.
+
+Generation runs concurrently across requests (verified: parallel utterances
+neither error nor truncate and run at single-stream speed); only model loading
+and voice registration are serialized. Supported Linux x86_64 wheels require
+AVX2/FMA/F16C; other CPUs may need a source build (see the upstream Phonon
+Python guide).
+
+**Phonon needs the project virtualenv.** Install and run the server with
+`.venv/bin/python server.py`; the system `python3` does not have `ptts`, and
+`/ws/tts` will answer `Phonon requires: uv pip install ...`. When running as a
+service, point `ExecStart` at the venv interpreter:
+
+```ini
+ExecStart=/home/jacob/envoy/.venv/bin/python /home/jacob/envoy/server.py
+```
 
 The terminal itself works without any keys configured.
 

@@ -45,10 +45,9 @@ from envoy_registry import (
     socket_paths as registry_socket_paths,
 )
 from env_config import get_env_settings, save_env_settings
-from speech import synthesize_speech
 from terminal_session import SessionTerminal
 from agent import AgentMaxTurnsError
-from voice_chat import CancelledError, process_text_message, process_voice_message, transcribe_audio
+from voice_chat import CancelledError, process_text_message, process_voice_message
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -2226,9 +2225,6 @@ class EnvoyService:
         except OSError as exc:
             raise ValueError("File not found") from exc
 
-    def synthesize_text(self, text: str) -> dict[str, str | None]:
-        return {"audio": synthesize_speech(text[:12000])}
-
     def send_text_message(self, session_id: str, text: str,
                           agent_settings: dict | None = None) -> dict[str, object]:
         session = self._get_session(session_id)
@@ -2261,7 +2257,6 @@ class EnvoyService:
                 "response": reply,
                 "speech": speech,
                 "commands": iface.commands,
-                "audio": synthesize_speech(speech) if speech else None,
             }
             with session._lock:
                 session._last_agent_request = (request_key, time.monotonic())
@@ -2309,7 +2304,6 @@ class EnvoyService:
                 "response": reply,
                 "speech": speech,
                 "commands": iface.commands,
-                "audio": synthesize_speech(speech) if speech else None,
             }
             with session._lock:
                 session._last_agent_request = (request_key, time.monotonic())
@@ -2323,9 +2317,6 @@ class EnvoyService:
         finally:
             session.voice_cancel = None
             session.agent_lock.release()
-
-    def transcribe_audio(self, audio_b64: str, mime_type: str) -> dict[str, str]:
-        return {"text": transcribe_audio(self._decode(audio_b64), mime_type)}
 
     def cancel_agent(self, session_id: str) -> dict[str, bool]:
         session = self._get_session(session_id)

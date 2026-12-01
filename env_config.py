@@ -61,19 +61,28 @@ CONFIG_KEYS = {
         "label": "Google API Key",
         "required_for": ["text_agent", "voice_agent"],
     },
-    "GROQ_API_KEY": {
-        "label": "Groq API Key",
-        "required_for": [],
-    },
     "INWORLD_API_KEY": {
         "label": "Inworld API Key",
-        "required_for": ["speech", "dictation"],
+        "required_for": ["dictation"],
     },
     "UPLOAD_LINK_URL": {
         "label": "Upload Link URL",
         "required_for": [],
     },
+    "PHONON_VOICE": {
+        "label": "Phonon Voice",
+        "required_for": [],
+    },
+    "PHONON_TTS_MODEL": {
+        "label": "Phonon Model",
+        "required_for": [],
+    },
 }
+
+
+def get_phonon_setting(key: str) -> str:
+    load_app_env()
+    return os.environ.get(key, "").strip()
 
 
 def load_app_env() -> None:

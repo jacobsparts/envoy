@@ -2,33 +2,17 @@
 
 from __future__ import annotations
 
-import base64
-import io
+from contextlib import closing
 import json
-import os
 import re
-import wave
+import threading
 
-import requests
-
-from env_config import load_app_env
+from env_config import get_phonon_setting, load_app_env
 
 
 load_app_env()
 
-GEMINI_TTS_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-tts-preview:generateContent"
-INWORLD_TTS_URL = "https://api.inworld.ai/tts/v1/voice:stream"
-GOOGLE_TTS_SAMPLE_RATE = 24000
-INWORLD_TTS_SAMPLE_RATE = 48000
-DEFAULT_TTS_VOICE = "Sulafat"
-DEFAULT_INWORLD_VOICE = "Ashley"
-DEFAULT_TTS_DIRECTOR_NOTES = (
-    "Style: Deadpan. Dry, restrained, matter-of-fact delivery. "
-    "Avoid upbeat or overly expressive reads.\n"
-    "Pacing: Rapid-fire. Fast, efficient delivery with minimal pauses, "
-    "but still clear and intelligible.\n"
-    "Accent: General American."
-)
+DEFAULT_PHONON_VOICE = "Juniper"
 
 
 def strip_markdown(text: str) -> str:
@@ -45,196 +29,92 @@ def strip_markdown(text: str) -> str:
     return text.strip()
 
 
-def chunk_text(text: str, limit: int = 800) -> list[str]:
-    chunks = []
-    while len(text) > limit:
-        cut = -1
-        for end in ". ! ? .\n !\n ?\n".split():
-            i = text.rfind(end, 0, limit)
-            if i > cut:
-                cut = i + len(end)
-        if cut <= 0:
-            cut = text.rfind(" ", 0, limit)
-            if cut <= 0:
-                cut = limit
-        chunks.append(text[:cut].strip())
-        text = text[cut:].strip()
-    if text:
-        chunks.append(text)
-    return chunks
+
+def stream_speech_ws(client_conn, text: str, voice: str = ""):
+    """Stream Phonon TTS PCM over an open WebSocket client connection."""
+    return stream_phonon_speech_ws(client_conn, text, voice=voice)
 
 
-def build_tts_prompt(transcript: str, director_notes: str = DEFAULT_TTS_DIRECTOR_NOTES) -> str:
-    return (
-        "Generate speech audio for the transcript below. "
-        "Follow the director notes, but speak only the transcript content.\n\n"
-        "### DIRECTOR'S NOTES\n"
-        f"{director_notes.strip()}\n\n"
-        "### TRANSCRIPT\n"
-        f"{transcript.strip()}"
-    )
+_phonon_lock = threading.Lock()
+_phonon_tts = None
+_phonon_key = None
 
 
-def _pcm_to_wav_base64(pcm_data: bytes, sample_rate: int) -> str | None:
-    if not pcm_data:
-        return None
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm_data)
-    return base64.b64encode(buf.getvalue()).decode()
+def resolve_phonon_voice(voice: str | None = None) -> str:
+    return (voice or "").strip() or get_phonon_setting("PHONON_VOICE") or DEFAULT_PHONON_VOICE
 
 
-def _synthesize_google_speech(text: str, voice: str = DEFAULT_TTS_VOICE) -> str | None:
-    google_api_key = os.environ.get("GOOGLE_API_KEY", "").strip()
-    if not text or not google_api_key:
-        return None
+def _register_phonon_voice(model, voice: str) -> None:
+    """Register a catalog voice; the caller must hold `_phonon_lock`.
 
-    pcm_data = bytearray()
-    for chunk in chunk_text(text):
-        prompt = build_tts_prompt(chunk)
-        resp = requests.post(
-            GEMINI_TTS_URL,
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": google_api_key,
-            },
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "responseModalities": ["AUDIO"],
-                    "speechConfig": {
-                        "voiceConfig": {
-                            "prebuiltVoiceConfig": {
-                                "voiceName": voice,
-                            }
-                        }
-                    },
-                },
-                "model": "gemini-3.1-flash-tts-preview",
-            },
-            timeout=120,
-        )
-        if not resp.ok:
-            continue
-        try:
-            data = resp.json()
-            audio_b64 = data["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
-            pcm_data.extend(base64.b64decode(audio_b64))
-        except (ValueError, KeyError, IndexError, TypeError):
-            continue
-
-    return _pcm_to_wav_base64(bytes(pcm_data), GOOGLE_TTS_SAMPLE_RATE)
-
-
-def _synthesize_inworld_speech(text: str, voice: str = DEFAULT_INWORLD_VOICE) -> str | None:
-    inworld_api_key = os.environ.get("INWORLD_API_KEY", "").strip()
-    if not text or not inworld_api_key:
-        return None
-
-    pcm_data = bytearray()
-    for chunk in chunk_text(text, limit=200):
-        resp = requests.post(
-            INWORLD_TTS_URL,
-            headers={
-                "Authorization": f"Basic {inworld_api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "text": chunk,
-                "voice_id": voice,
-                "model_id": "inworld-tts-1.5-mini",
-                "audio_config": {
-                    "audio_encoding": "LINEAR16",
-                    "sample_rate_hertz": INWORLD_TTS_SAMPLE_RATE,
-                    "speaking_rate": 1.2,
-                },
-            },
-            stream=True,
-        )
-        if not resp.ok:
-            continue
-        for line in resp.iter_lines(decode_unicode=True):
-            if not line or not line.strip():
-                continue
-            try:
-                result = json.loads(line).get("result", {})
-                if "audioContent" in result:
-                    audio_bytes = base64.b64decode(result["audioContent"])
-                    if len(audio_bytes) > 44 and audio_bytes[:4] == b"RIFF":
-                        audio_bytes = audio_bytes[44:]
-                    pcm_data.extend(audio_bytes)
-            except (json.JSONDecodeError, KeyError):
-                continue
-
-    return _pcm_to_wav_base64(bytes(pcm_data), INWORLD_TTS_SAMPLE_RATE)
-
-
-def stream_inworld_speech_ws(client_conn, text: str, voice: str = DEFAULT_INWORLD_VOICE):
-    """Stream Inworld TTS PCM audio chunks to a WebSocket client connection."""
-    inworld_api_key = os.environ.get("INWORLD_API_KEY", "").strip()
-    if not inworld_api_key:
-        client_conn.send(json.dumps({"error": "INWORLD_API_KEY is not set"}))
-        client_conn.close()
+    ptts registers the voice while opening the stream and then rejects the empty
+    text, so an empty stream plus closing it is enough to warm the voice in.
+    """
+    if voice in model.voices:
         return
-
-    clean_text = strip_markdown(text)
-    if not clean_text:
-        client_conn.send(json.dumps({"done": True}))
-        client_conn.close()
-        return
-
-    # Inworld accepts up to 4000 characters per stream request.
-    # Chunk by up to 3000 chars on sentence boundaries for large selections.
-    chunks = chunk_text(clean_text, limit=3000)
-
     try:
-        for chunk in chunks:
-            resp = requests.post(
-                INWORLD_TTS_URL,
-                headers={
-                    "Authorization": f"Basic {inworld_api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "text": chunk,
-                    "voice_id": voice,
-                    "model_id": "inworld-tts-1.5-mini",
-                    "audio_config": {
-                        "audio_encoding": "LINEAR16",
-                        "sample_rate_hertz": INWORLD_TTS_SAMPLE_RATE,
-                        "speaking_rate": 1.2,
-                    },
-                },
-                stream=True,
-            )
-            if not resp.ok:
-                try:
-                    err_msg = resp.json().get("error", {}).get("message", resp.text)
-                except Exception:
-                    err_msg = resp.text
-                client_conn.send(json.dumps({"error": f"Inworld TTS error: {err_msg}"}))
-                break
+        stream = model.stream("", voice=voice)
+    except LookupError as exc:
+        raise RuntimeError(f"Phonon voice {voice!r} is not in the voice catalog") from exc
+    except ValueError:
+        return
+    stream.close()
 
-            for line in resp.iter_lines(decode_unicode=True):
-                if not line or not line.strip():
-                    continue
-                try:
-                    res = json.loads(line).get("result", {})
-                    audio_b64 = res.get("audioContent")
-                    if audio_b64:
-                        raw = base64.b64decode(audio_b64)
-                        if len(raw) > 44 and raw[:4] == b"RIFF":
-                            pcm = raw[44:]
-                        else:
-                            pcm = raw
-                        if pcm:
-                            client_conn.send(pcm)
-                except Exception:
-                    continue
 
+def _phonon_model(voice: str):
+    """Return the shared Phonon model with `voice` registered, constructing it once.
+
+    A catalog voice is downloaded from Hugging Face the first time it is used, so the
+    configured default voice is registered at construction instead of mid-sentence.
+    """
+    global _phonon_tts, _phonon_key
+    key = get_phonon_setting("PHONON_TTS_MODEL") or None
+    if _phonon_tts is None or _phonon_key != key:
+        with _phonon_lock:
+            if _phonon_tts is None or _phonon_key != key:
+                try:
+                    import ptts
+                except ImportError as exc:
+                    raise RuntimeError("Phonon requires: uv pip install --python .venv/bin/python ptts==0.4.0") from exc
+                model = ptts.TTS(model=key, lang="en", quant="q8", device="cpu")
+                _phonon_tts, _phonon_key = model, key
+                _register_phonon_voice(model, resolve_phonon_voice())
+    if voice not in _phonon_tts.voices:
+        with _phonon_lock:
+            _register_phonon_voice(_phonon_tts, voice)
+    return _phonon_tts
+
+
+def _phonon_pcm(text: str, voice: str):
+    # Only model construction and voice registration are serialized; streams run
+    # concurrently (verified: parallel streams neither error nor truncate, and run at
+    # single-stream speed).
+    if not text:
+        return
+    tts = _phonon_model(voice)
+    import numpy as np
+    with tts.stream(text, voice=voice) as audio:
+        sample_rate = tts.sample_rate
+        for chunk in audio:
+            pcm = (np.clip(chunk, -1, 1) * 32767).astype("<i2").tobytes()
+            if pcm:
+                yield pcm, sample_rate
+
+
+def stream_phonon_speech_ws(client_conn, text: str, voice: str = ""):
+    """Stream Phonon PCM audio chunks to a WebSocket client connection."""
+    try:
+        clean = strip_markdown(text[:12000])
+        if not clean:
+            client_conn.send(json.dumps({"done": True}))
+            return
+        sent_rate = False
+        with closing(_phonon_pcm(clean, resolve_phonon_voice(voice))) as audio:
+            for pcm, sample_rate in audio:
+                if not sent_rate:
+                    client_conn.send(json.dumps({"sample_rate": sample_rate}))
+                    sent_rate = True
+                client_conn.send(pcm)
         client_conn.send(json.dumps({"done": True}))
     except Exception as exc:
         try:
@@ -246,11 +126,3 @@ def stream_inworld_speech_ws(client_conn, text: str, voice: str = DEFAULT_INWORL
             client_conn.close()
         except Exception:
             pass
-
-def synthesize_speech(text: str, voice: str = DEFAULT_TTS_VOICE) -> str | None:
-    text = strip_markdown(text)
-    if not text:
-        return None
-    if os.environ.get("INWORLD_API_KEY", "").strip():
-        return _synthesize_inworld_speech(text)
-    return _synthesize_google_speech(text, voice=voice)

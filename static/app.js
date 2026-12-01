@@ -276,14 +276,14 @@ class BrowserTransport {
   }
 
   write(data) {
-    if (!this.sessionId || window.__envoyInputBlocked) return Promise.resolve();
+    if (!this.sessionId) return Promise.resolve();
     const transformed = window.__envoyTransformWriteData ? window.__envoyTransformWriteData(data) : data;
     if (transformed == null) return Promise.resolve();
     return this._enqueueWrite(transformed);
   }
 
   writeBytes(bytes) {
-    if (!this.sessionId || window.__envoyInputBlocked) return Promise.resolve();
+    if (!this.sessionId) return Promise.resolve();
     return this._enqueueWrite(bytes);
   }
 
@@ -391,14 +391,6 @@ class BrowserTransport {
     return resp.text();
   }
 
-  async synthesizeText(text) {
-    return this.requestJson("/api/tts", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
-    });
-  }
-
   async sendTextMessage(text, agentSettings) {
     return this.requestJson("/api/text", {
       method: "POST",
@@ -420,17 +412,6 @@ class BrowserTransport {
     const response = await fetch(this.basePath + "/api/voice", {
       method: "POST",
       headers,
-      body: audioBlob,
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || `${response.status} ${response.statusText}`);
-    return data;
-  }
-
-  async transcribeAudio(audioBlob, mime) {
-    const response = await fetch(this.basePath + "/api/transcribe", {
-      method: "POST",
-      headers: { "Content-Type": mime },
       body: audioBlob,
     });
     const data = await response.json().catch(() => ({}));
@@ -794,7 +775,7 @@ class TerminalTab {
     });
 
     this.term.onData(data => {
-      if (!this.disconnected && !this._suppressInput && !window.__envoyInputBlocked) {
+      if (!this.disconnected && !this._suppressInput) {
         this.hasInput = true;
         this.manager.recordTtsInput(this, data);
         this.transport.write(data).catch(err => this.handleWriteError(err));
@@ -1323,6 +1304,24 @@ class TerminalTab {
   }
 }
 
+// Declared before TabManager so every method can reach a toast even if the DOM
+// helper below is somehow unavailable (a missing `toast` element must never turn
+// a TTS error into a second, more confusing ReferenceError).
+function notify(message, persistent = false) {
+  if (typeof showToast === "function") {
+    showToast(message, persistent, true);
+    return;
+  }
+  const el = document.getElementById("toast");
+  if (!el) {
+    console.warn(message);
+    return;
+  }
+  el.textContent = String(message);
+  el.classList.add("active");
+  if (!persistent) setTimeout(() => el.classList.remove("active"), 5000);
+}
+
 class TabManager {
   constructor(baseTransport, elements) {
     this.baseTransport = baseTransport;
@@ -1336,11 +1335,12 @@ class TabManager {
     window.name = `envoy-window:${this.windowId}`;
     this.stateKey = `envoy-tab-state:${this.windowId}`;
     this.pendingTransfers = new Map();
-    this.ttsAudio = null;
-    this.ttsAudioFinish = null;
     this.ttsCurrentItem = null;
     this.ttsQueue = [];
     this.ttsPlaying = false;
+    this.ttsStream = null;
+    this.ttsPriorityTab = null;
+    this.ttsPriorityText = "";
     this._bc = typeof BroadcastChannel === "function" ? new BroadcastChannel("envoy-tabs") : null;
     if (this._bc) {
       this._bc.onmessage = e => {
@@ -1552,26 +1552,40 @@ class TabManager {
     if (!clean) throw new Error("Select text to read");
     const tab = this.activeTab;
     if (!tab) throw new Error("No active terminal");
-
-    if (tab.transport.getTtsWsUrl && window.WebSocket && (window.AudioContext || window.webkitAudioContext)) {
-      this.streamSpeakText(clean, tab);
-      return;
-    }
-
-    const result = await tab.transport.synthesizeText(clean.slice(0, 12000));
-    if (!result.audio) throw new Error("Speech synthesis returned no audio");
-    this.ttsQueue.push({ tab: null, audio: result.audio });
-    this.playNextSpeech();
+    this.startSpeechStream(clean, tab, false);
   }
 
-  streamSpeakText(text, tab) {
-    if (this.ttsAudio) {
-      try { this.ttsAudio.pause(); } catch (e) {}
-      this.ttsAudioFinish?.();
+  speakAgentSpeech(tab, text) {
+    const clean = String(text || "").trim();
+    if (!tab || !clean) return;
+    this.ttsPriorityText = clean;
+    this.ttsPriorityTab = tab;
+    this.startSpeechStream(clean, tab, true);
+  }
+
+  resumeSpeech() {
+    this.ttsPriorityTab = null;
+    this.ttsPriorityText = "";
+    this.startSpeechStream("", null, false);
+  }
+
+  stopSpeechStream() {
+    const stream = this.ttsStream;
+    if (stream) {
+      this.ttsStream = null;
+      stream.stop();
     }
-    if (this.ttsStreamCleanup) {
-      try { this.ttsStreamCleanup(); } catch (e) {}
-      this.ttsStreamCleanup = null;
+    this.ttsPlaying = false;
+    this.ttsCurrentItem = null;
+    this.ttsPriorityTab = null;
+    this.ttsPriorityText = "";
+    this.onTtsStateChange?.(false);
+  }
+
+  startSpeechStream(text, tab, priority) {
+    if (this.ttsStream) {
+      this.ttsStream.abort(this.ttsPriorityTab, this.ttsPriorityText);
+      this.ttsStream = null;
     }
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -1579,60 +1593,110 @@ class TabManager {
     if (audioCtx.state === "suspended") {
       audioCtx.resume().catch(() => {});
     }
-    const sampleRate = 48000;
-    let nextPlayTime = 0;
-    let stopped = false;
-    let ws = null;
+    const state = {
+      stopped: false,
+      finished: false,
+      cleanEnd: false,
+      handoffTab: null,
+      handoffText: "",
+      sampleRate: 48000,
+      nextPlayTime: 0,
+      ws: null,
+      timer: null,
+    };
 
-    const cleanup = () => {
-      if (stopped) return;
-      stopped = true;
-      if (this.ttsStreamCleanup === cleanup) {
+    const closeAll = () => {
+      state.stopped = true;
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      if (state.ws) {
+        try { state.ws.close(); } catch (e) {}
+        state.ws = null;
+      }
+      if (audioCtx.state !== "closed") {
+        try { audioCtx.close(); } catch (e) {}
+      }
+      if (this.ttsStream === stream) {
+        this.ttsStream = null;
         this.ttsStreamCleanup = null;
         this.ttsPlaying = false;
         this.onTtsStateChange?.(false);
       }
-      if (ws) {
-        try { ws.close(); } catch (e) {}
-        ws = null;
-      }
-      if (audioCtx && audioCtx.state !== "closed") {
-        try { audioCtx.close(); } catch (e) {}
-      }
     };
 
-    this.ttsStreamCleanup = cleanup;
+    const stream = {
+      stop: () => {
+        state.cleanEnd = true;
+        closeAll();
+      },
+      abort: (handoffTab, handoffText) => {
+        state.handoffTab = handoffTab;
+        state.handoffText = handoffText;
+        if (state.stopped) return;
+        if (state.finished) {
+          closeAll();
+          if (handoffText) this.resumeSpeech();
+        }
+        // Otherwise drainAndFinish() runs once the last chunk has been queued.
+      },
+    };
+    this.ttsStream = stream;
+    this.ttsStreamCleanup = () => stream.stop();
     this.ttsPlaying = true;
     this.onTtsStateChange?.(true);
 
     try {
-      const wsUrl = tab.transport.getTtsWsUrl();
-      ws = new WebSocket(wsUrl);
+      state.ws = new WebSocket(tab.transport.getTtsWsUrl());
+      const ws = state.ws;
       ws.binaryType = "arraybuffer";
 
       ws.onopen = () => {
-        ws.send(JSON.stringify({ text: text.slice(0, 12000), voice: "Ashley" }));
+        ws.send(JSON.stringify({
+          text: text.slice(0, 12000),
+          speech_tab_id: tab.id,
+          speech_priority: priority,
+        }));
+      };
+
+      const drainAndFinish = () => {
+        if (state.cleanEnd) return;
+        const remaining = Math.max(0, (state.nextPlayTime - audioCtx.currentTime) * 1000);
+        if (state.timer) clearTimeout(state.timer);
+        state.timer = setTimeout(() => {
+          if (state.stopped) return;
+          const resume = !!state.handoffText;
+          state.handoffText = "";
+          closeAll();
+          if (resume) this.resumeSpeech();
+        }, remaining + 150);
+      };
+
+      const cleanup = () => {
+        state.cleanEnd = true;
+        closeAll();
       };
 
       ws.onmessage = evt => {
-        if (stopped) return;
+        if (state.stopped) return;
         if (typeof evt.data === "string") {
           try {
             const msg = JSON.parse(evt.data);
             if (msg.error) {
-              showToast("TTS: " + msg.error, true);
+              notify("TTS: " + msg.error, true);
               cleanup();
+            } else if (msg.sample_rate) {
+              state.sampleRate = msg.sample_rate;
             } else if (msg.done) {
-              const remaining = Math.max(0, (nextPlayTime - audioCtx.currentTime) * 1000);
-              setTimeout(() => {
-                if (!stopped) cleanup();
-              }, remaining + 200);
+              state.finished = true;
+              drainAndFinish();
             }
           } catch (e) {}
           return;
         }
 
-        // Binary PCM chunk received (16-bit LINEAR16 @ 48kHz)
+        // Binary PCM chunk received (16-bit LINEAR16 at the reported sample rate)
         const arrayBuf = evt.data;
         if (!arrayBuf || arrayBuf.byteLength < 2) return;
         const pcm16 = new Int16Array(arrayBuf);
@@ -1642,7 +1706,7 @@ class TabManager {
           float32[i] = val < 0 ? val / 32768.0 : val / 32767.0;
         }
 
-        const audioBuf = audioCtx.createBuffer(1, float32.length, sampleRate);
+        const audioBuf = audioCtx.createBuffer(1, float32.length, state.sampleRate);
         audioBuf.copyToChannel(float32, 0);
 
         const source = audioCtx.createBufferSource();
@@ -1653,36 +1717,40 @@ class TabManager {
           audioCtx.resume().catch(() => {});
         }
         const now = audioCtx.currentTime;
-        if (nextPlayTime < now) {
+        if (state.nextPlayTime < now) {
           // Give audio hardware 150ms buffer lead time on start to avoid clipping first word
-          nextPlayTime = now + 0.15;
+          state.nextPlayTime = now + 0.15;
         }
-        source.start(nextPlayTime);
-        nextPlayTime += audioBuf.duration;
+        source.start(state.nextPlayTime);
+        state.nextPlayTime += audioBuf.duration;
       };
 
       ws.onerror = () => {
-        if (!stopped) {
-          showToast("TTS WebSocket error", true);
+        if (state.stopped) return;
+        // Include what we know: a failed handshake and a dropped stream look the
+        // same from here, so name the URL and the last close code.
+        notify(`TTS WebSocket error (${ws.url})`, true);
+        cleanup();
+      };
+
+      ws.onclose = evt => {
+        if (state.stopped) return;
+        if (state.finished) {
+          drainAndFinish();
+        } else if (!state.handoffText) {
+          // Ended before the server said "done": surface the close code instead of
+          // failing silently, which is how a refused upgrade shows up.
+          if (!evt.wasClean) notify(`TTS connection closed (${evt.code} ${ws.url})`, true);
           cleanup();
         }
       };
-
-      ws.onclose = () => {
-        if (!stopped) {
-          const remaining = Math.max(0, (nextPlayTime - audioCtx.currentTime) * 1000);
-          setTimeout(() => {
-            if (!stopped) cleanup();
-          }, remaining + 100);
-        }
-      };
     } catch (err) {
-      showToast("TTS: " + (err.message || err), true);
-      cleanup();
+      notify("TTS: " + (err.message || err), true);
+      closeAll();
     }
   }
 
-  async playNextSpeech() {
+  playNextSpeech() {
     if (this.ttsPlaying || !this.ttsQueue.length) return;
     const item = this.ttsQueue.shift();
     if (item.tab && !item.tab.ttsContinuous) {
@@ -1692,55 +1760,12 @@ class TabManager {
     this.ttsPlaying = true;
     this.ttsCurrentItem = item;
     this.onTtsStateChange?.(true);
-    try {
-      const audioData = item.audio || (await item.tab.transport.synthesizeText(item.text)).audio;
-      if (item.tab && !item.tab.ttsContinuous) return;
-      if (!audioData) throw new Error("Speech synthesis returned no audio");
-      await new Promise((resolve, reject) => {
-        const audio = new Audio(`data:audio/wav;base64,${audioData}`);
-        let settled = false;
-        const finish = error => {
-          if (settled) return;
-          settled = true;
-          audio.onended = null;
-          audio.onerror = null;
-          this.ttsAudioFinish = null;
-          if (error) reject(error);
-          else resolve();
-        };
-        this.ttsAudio = audio;
-        this.ttsAudioFinish = () => finish();
-        audio.onended = () => finish();
-        audio.onerror = () => finish(new Error("Unable to play speech audio"));
-        audio.play().catch(finish);
-      });
-    } catch (err) {
-      showToast("TTS: " + (err.message || err), true);
-    } finally {
-      this.ttsAudio = null;
-      this.ttsAudioFinish = null;
-      this.ttsCurrentItem = null;
-      this.ttsPlaying = false;
-      this.onTtsStateChange?.(false);
-      this.playNextSpeech();
-    }
+    this.startSpeechStream(item.text, item.tab, false);
   }
 
   stopSpeech() {
     this.ttsQueue = [];
-    if (this.ttsAudio) {
-      try { this.ttsAudio.pause(); } catch (e) {}
-      this.ttsAudioFinish?.();
-      this.ttsAudio = null;
-      this.ttsAudioFinish = null;
-    }
-    if (this.ttsStreamCleanup) {
-      try { this.ttsStreamCleanup(); } catch (e) {}
-      this.ttsStreamCleanup = null;
-    }
-    this.ttsPlaying = false;
-    this.ttsCurrentItem = null;
-    this.onTtsStateChange?.(false);
+    this.stopSpeechStream();
   }
 
   stopSpeechForTab(tab) {
@@ -1749,15 +1774,10 @@ class TabManager {
     tab.ttsBuffer = "";
     tab.ttsEcho = "";
     tab.ttsEchoMatch = "";
-    if (this.ttsAudio && this.ttsCurrentItem?.tab === tab) {
-      this.ttsAudio.pause();
-      this.ttsAudioFinish?.();
+    if (this.ttsStream && this.ttsCurrentItem?.tab === tab && this.ttsPriorityTab !== tab) {
+      this.stopSpeechStream();
     }
-    if (this.ttsStreamCleanup) {
-      try { this.ttsStreamCleanup(); } catch (e) {}
-      this.ttsStreamCleanup = null;
-    }
-    if (!this.ttsQueue.length && !this.ttsAudio && !this.ttsStreamCleanup) {
+    if (!this.ttsQueue.length && !this.ttsStream) {
       this.onTtsStateChange?.(false);
     }
   }
@@ -2486,13 +2506,13 @@ function init(baseTransport, config) {
 
   function writeSequenceToCurrentTab(sequence) {
     const tab = currentTab();
-    if (!tab || tab.disconnected || window.__envoyInputBlocked) return Promise.resolve();
+    if (!tab || tab.disconnected) return Promise.resolve();
     return tab.transport.write(sequence).catch(err => tab.handleWriteError(err));
   }
 
   function writeBytesToCurrentTab(bytes) {
     const tab = currentTab();
-    if (!tab || tab.disconnected || window.__envoyInputBlocked) return Promise.resolve();
+    if (!tab || tab.disconnected) return Promise.resolve();
     return tab.transport.writeBytes(bytes).catch(err => tab.handleWriteError(err));
   }
 
@@ -3521,16 +3541,20 @@ function init(baseTransport, config) {
   let voiceMode = null;
   let voiceCancelPending = false;
   let voiceShouldRestoreTerminalFocus = false;
-  let voiceAudio = null;
-  let voiceAudioObjectUrl = "";
+  let voiceSpeaking = null;
   let voiceDictSession = null;
 
   function cancelVoiceAgent() {
     currentTab()?.transport.cancelAgent().catch(() => {});
   }
 
+  function speakingTab() {
+    if (voiceSpeaking) return voiceSpeaking.tab;
+    return manager.ttsPriorityTab;
+  }
+
   function updateVoiceControls() {
-    const audioPlaying = !!voiceAudio;
+    const audioPlaying = !!speakingTab();
     spMic.classList.toggle("cancelling", voiceCancelPending && voiceMode === "agent");
     spCancel.classList.toggle("audio-playing", audioPlaying);
     spCancel.disabled = voiceCancelPending || (!voiceRecorder && !voiceAbort && !audioPlaying);
@@ -3541,17 +3565,31 @@ function init(baseTransport, config) {
     updateVoiceControls();
   };
 
+  manager.onSpeechDone = (tab) => {
+    const reply = voiceSpeaking;
+    if (!reply || (tab && reply.tab !== tab)) return;
+    finishVoiceReply(reply.data);
+  };
+
   function stopVoiceAudio() {
-    if (voiceAudio) {
-      voiceAudio.pause();
-      voiceAudio.src = "";
-      voiceAudio = null;
-    }
-    if (voiceAudioObjectUrl) {
-      URL.revokeObjectURL(voiceAudioObjectUrl);
-      voiceAudioObjectUrl = "";
-    }
-    window.__envoyInputBlocked = false;
+    if (!voiceSpeaking) return;
+    voiceSpeaking = null;
+    manager.stopSpeech();
+  }
+
+  function speakAgentReply(tab, data) {
+    if (!tab || !data.speech) return;
+    voiceSpeaking = { tab, data };
+    manager.speakAgentSpeech(tab, data.speech);
+  }
+
+  function finishVoiceReply(data) {
+    if (!voiceSpeaking || voiceSpeaking.data !== data) return;
+    voiceSpeaking = null;
+    const msg = data.speech || data.response;
+    if (msg) showToast(msg, false, true);
+    else dismissToast();
+    voiceReset();
   }
 
   function voiceReset() {
@@ -3576,25 +3614,6 @@ function init(baseTransport, config) {
     spDict.classList.remove("recording", "processing");
     updateVoiceControls();
     if (restoreTerminalFocus) focusCurrent();
-  }
-
-  function playAgentAudio(audioB64) {
-    if (!audioB64) return false;
-    stopVoiceAudio();
-    const audio = new Audio("data:audio/wav;base64," + audioB64);
-    voiceAudio = audio;
-    window.__envoyInputBlocked = true;
-    updateVoiceControls();
-    const finish = () => {
-      if (voiceAudio !== audio) return;
-      voiceAudio = null;
-      window.__envoyInputBlocked = false;
-      voiceReset();
-    };
-    audio.addEventListener("ended", finish, { once: true });
-    audio.addEventListener("error", finish, { once: true });
-    audio.play().catch(() => finish());
-    return true;
   }
 
   function startStreamingDictation({ transport, onText, onError, onStop }) {
@@ -3664,10 +3683,7 @@ function init(baseTransport, config) {
         return;
       }
       mediaStream = stream;
-      const wsUrl = transport.getTranscribeWsUrl ? transport.getTranscribeWsUrl() : (
-        (window.location.protocol === "https:" ? "wss:" : "ws:") + "//" + window.location.host + "/envoy/ws/transcribe"
-      );
-      ws = new WebSocket(wsUrl);
+      ws = new WebSocket(transport.getTranscribeWsUrl());
       ws.binaryType = "arraybuffer";
 
       ws.onmessage = evt => {
@@ -3736,7 +3752,7 @@ function init(baseTransport, config) {
 
   function startDictation() {
     const tab = currentTab();
-    if (!tab || voiceDictSession || voiceRecorder || voiceAudio) return;
+    if (!tab || voiceDictSession || voiceRecorder || speakingTab()) return;
     voiceShouldRestoreTerminalFocus = keyboardVisible && terminalInputActive;
     if (!navigator.mediaDevices || !window.WebSocket) {
       showToast("Realtime dictation not supported");
@@ -3788,7 +3804,7 @@ function init(baseTransport, config) {
       return;
     }
     const tab = currentTab();
-    if (!tab || voiceRecorder || voiceAudio) return;
+    if (!tab || voiceRecorder || speakingTab()) return;
     voiceShouldRestoreTerminalFocus = keyboardVisible && terminalInputActive;
     if (!navigator.mediaDevices || !window.MediaRecorder) {
       showToast("Voice not supported");
@@ -3829,11 +3845,13 @@ function init(baseTransport, config) {
           }
           tab.addAgentLog(data.response, data.commands);
           manager.renderAgentLog();
-          const msg = data.speech || data.response;
-          const isPlayingAudio = playAgentAudio(data.audio);
-          if (msg) showToast(msg, false, true);
-          else dismissToast();
-          if (!isPlayingAudio) voiceReset();
+          speakAgentReply(tab, data);
+          if (!voiceSpeaking) {
+            const msg = data.speech || data.response;
+            if (msg) showToast(msg, false, true);
+            else dismissToast();
+            voiceReset();
+          }
         }).catch(err => {
           if (controller.signal.aborted) {
             voiceReset();
@@ -3904,7 +3922,9 @@ function init(baseTransport, config) {
       showToast("Cancelled");
       return true;
     }
-    if (voiceAudio) {
+    if (speakingTab()) {
+      voiceSpeaking = null;
+      manager.stopSpeech();
       voiceReset();
       dismissToast();
       showToast("Cancelled");
@@ -4307,7 +4327,7 @@ function init(baseTransport, config) {
       }
       tab.addAgentLog(data.response, data.commands, text);
       manager.renderAgentLog();
-      const isPlayingAudio = playAgentAudio(data.audio);
+      if (data.speech) manager.speakAgentSpeech(tab, data.speech);
       const msg = data.speech || data.response;
       if (msg) showToast(msg, false, true);
       else dismissToast();
@@ -4569,8 +4589,8 @@ function init(baseTransport, config) {
   });
 
   const settingsGoogle = document.getElementById("settings-google");
-  const settingsGroq = document.getElementById("settings-groq");
   const settingsInworld = document.getElementById("settings-inworld");
+  const settingsPhononVoice = document.getElementById("settings-phonon-voice");
   const settingsUploadLink = document.getElementById("settings-upload-link");
   const settingsSave = document.getElementById("settings-save");
   const settingsClose = document.getElementById("settings-close");
@@ -4580,7 +4600,7 @@ function init(baseTransport, config) {
   function renderSettingsStatus(settings) {
     const missing = [];
     if (!settings.GOOGLE_API_KEY?.present) missing.push("Google");
-    if (!settings.INWORLD_API_KEY?.present && !settings.GROQ_API_KEY?.present) missing.push("Inworld");
+    if (!settings.INWORLD_API_KEY?.present) missing.push("Inworld");
     if (!missing.length) {
       settingsStatus.textContent = "All configured.";
       settingsStatus.className = "success";
@@ -4593,8 +4613,9 @@ function init(baseTransport, config) {
   async function loadSettingsIntoForm() {
     const settings = await baseTransport.getSettings();
     settingsGoogle.value = settings.GOOGLE_API_KEY?.value || "";
-    settingsGroq.value = settings.GROQ_API_KEY?.value || "";
     settingsInworld.value = settings.INWORLD_API_KEY?.value || "";
+    const phononVoice = settings.PHONON_VOICE?.value || "";
+    settingsPhononVoice.value = Array.from(settingsPhononVoice.options).some(option => option.value === phononVoice) ? phononVoice : "";
     settingsUploadLink.value = settings.UPLOAD_LINK_URL?.value || "";
     uploadLinkUrl = settings.UPLOAD_LINK_URL?.value || "";
     renderSettingsStatus(settings);
@@ -4626,8 +4647,8 @@ function init(baseTransport, config) {
     try {
       const result = await baseTransport.saveSettings({
         GOOGLE_API_KEY: settingsGoogle.value,
-        GROQ_API_KEY: settingsGroq.value,
         INWORLD_API_KEY: settingsInworld.value,
+        PHONON_VOICE: settingsPhononVoice.value,
         UPLOAD_LINK_URL: settingsUploadLink.value,
       });
       uploadLinkUrl = settingsUploadLink.value;

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'envoy-v12';
+const CACHE_NAME = 'envoy-v17';
 const urlsToCache = [
   '/envoy/',
   '/envoy/static/app.css',
@@ -67,9 +67,11 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Static assets: network first, fallback to cache
+  // Static assets: network first, fallback to cache. The revalidation bypass
+  // below keeps a stale script (which once produced "showToast is not defined"
+  // from an old app.js) from being served after a server-side change.
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: 'no-store' })
       .then(response => {
         const responseToCache = response.clone();
         caches.open(CACHE_NAME).then(cache => {

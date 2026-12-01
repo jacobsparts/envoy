@@ -777,6 +777,19 @@ input, textarea, #select-overlay, #select-overlay *, #voice-log-content, #voice-
   margin-bottom: 6px;
   color: #4af;
 }
+.settings-field select {
+  width: 100%;
+  box-sizing: border-box;
+  background: #111;
+  color: #ccc;
+  border: 1px solid #444;
+  border-radius: 4px;
+  padding: 10px;
+  font: 14px 'Source Code Pro', monospace;
+  outline: none;
+  cursor: pointer;
+}
+.settings-field select:focus { border-color: #4af; }
 .settings-field input {
   width: 100%;
   box-sizing: border-box;
@@ -789,6 +802,12 @@ input, textarea, #select-overlay, #select-overlay *, #voice-log-content, #voice-
   outline: none;
 }
 .settings-field input:focus { border-color: #4af; }
+#settings-tts-hint {
+  margin: -4px 0 12px 0;
+  color: #888;
+  font-size: 12px;
+  line-height: 1.4;
+}
 #settings-status {
   min-height: 18px;
   margin-top: 4px;
