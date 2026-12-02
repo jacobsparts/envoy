@@ -3534,89 +3534,48 @@ function init(baseTransport, config) {
     if (e.target === agentLogModal) agentLogModal.classList.remove("active");
   });
 
-  let voiceRecorder = null;
-  let voiceStream = null;
-  let voiceCancelled = false;
-  let voiceAbort = null;
-  let voiceMode = null;
-  let voiceCancelPending = false;
-  let voiceShouldRestoreTerminalFocus = false;
-  let voiceSpeaking = null;
-  let voiceDictSession = null;
+  let activeOperation = null;
+  let finishSpokenReply = null;
 
-  function cancelVoiceAgent() {
-    currentTab()?.transport.cancelAgent().catch(() => {});
+  const playbackOperation = {
+    cancel() {
+      const finish = finishSpokenReply;
+      finishSpokenReply = null;
+      manager.stopSpeech();
+      finish?.(true);
+      showToast("Cancelled");
+    }
+  };
+
+  function setActiveOperation(operation) {
+    activeOperation = operation;
+    spCancel.disabled = !operation?.cancel;
+    spCancel.classList.toggle("audio-playing", operation === playbackOperation);
   }
 
-  function speakingTab() {
-    if (voiceSpeaking) return voiceSpeaking.tab;
-    return manager.ttsPriorityTab;
-  }
-
-  function updateVoiceControls() {
-    const audioPlaying = !!speakingTab();
-    spMic.classList.toggle("cancelling", voiceCancelPending && voiceMode === "agent");
-    spCancel.classList.toggle("audio-playing", audioPlaying);
-    spCancel.disabled = voiceCancelPending || (!voiceRecorder && !voiceAbort && !audioPlaying);
-    spTts.classList.toggle("playing", !!manager.ttsPlaying);
+  function endOperation(operation) {
+    if (activeOperation !== operation) return;
+    setActiveOperation(manager.ttsPlaying && manager.ttsPriorityTab ? playbackOperation : null);
   }
 
   manager.onTtsStateChange = () => {
-    updateVoiceControls();
-  };
-
-  manager.onSpeechDone = (tab) => {
-    const reply = voiceSpeaking;
-    if (!reply || (tab && reply.tab !== tab)) return;
-    finishVoiceReply(reply.data);
-  };
-
-  function stopVoiceAudio() {
-    if (!voiceSpeaking) return;
-    voiceSpeaking = null;
-    manager.stopSpeech();
-  }
-
-  function speakAgentReply(tab, data) {
-    if (!tab || !data.speech) return;
-    voiceSpeaking = { tab, data };
-    manager.speakAgentSpeech(tab, data.speech);
-  }
-
-  function finishVoiceReply(data) {
-    if (!voiceSpeaking || voiceSpeaking.data !== data) return;
-    voiceSpeaking = null;
-    const msg = data.speech || data.response;
-    if (msg) showToast(msg, false, true);
-    else dismissToast();
-    voiceReset();
-  }
-
-  function voiceReset() {
-    if (voiceDictSession) {
-      const s = voiceDictSession;
-      voiceDictSession = null;
-      s.stop();
+    spTts.classList.toggle("playing", !!manager.ttsPlaying);
+    if (!manager.ttsPlaying && finishSpokenReply) {
+      const finish = finishSpokenReply;
+      finishSpokenReply = null;
+      finish();
     }
-    if (voiceStream) {
-      voiceStream.getTracks().forEach(track => track.stop());
-      voiceStream = null;
+    if (!activeOperation || activeOperation === playbackOperation) {
+      setActiveOperation(manager.ttsPlaying && manager.ttsPriorityTab ? playbackOperation : null);
     }
-    stopVoiceAudio();
-    const restoreTerminalFocus = voiceShouldRestoreTerminalFocus;
-    voiceRecorder = null;
-    voiceCancelled = false;
-    voiceAbort = null;
-    voiceMode = null;
-    voiceCancelPending = false;
-    voiceShouldRestoreTerminalFocus = false;
-    spMic.classList.remove("recording", "processing", "cancelling");
-    spDict.classList.remove("recording", "processing");
-    updateVoiceControls();
-    if (restoreTerminalFocus) focusCurrent();
-  }
+  };
 
   function startStreamingDictation({ transport, onText, onError, onStop }) {
+    if (!navigator.mediaDevices || !window.WebSocket) {
+      onError?.(new Error("Realtime dictation not supported"));
+      onStop?.();
+      return null;
+    }
     let audioContext = null;
     let sourceNode = null;
     let processorNode = null;
@@ -3645,6 +3604,14 @@ function init(baseTransport, config) {
       }
     }
 
+    const operation = {
+      cancel() {
+        cleanup();
+        showToast("Cancelled");
+      }
+    };
+    setActiveOperation(operation);
+
     function cleanup() {
       if (stopped) return;
       stopped = true;
@@ -3658,7 +3625,8 @@ function init(baseTransport, config) {
         } catch (e) {}
         ws = null;
       }
-      if (onStop) onStop();
+      endOperation(operation);
+      onStop?.();
     }
 
     function finish() {
@@ -3687,6 +3655,7 @@ function init(baseTransport, config) {
       ws.binaryType = "arraybuffer";
 
       ws.onmessage = evt => {
+        if (stopped) return;
         try {
           const data = JSON.parse(evt.data);
           if (data.error) {
@@ -3706,7 +3675,9 @@ function init(baseTransport, config) {
       };
 
       ws.onerror = () => {
-        if (!stopped && onError) onError(new Error("Transcription WebSocket connection failed"));
+        if (stopped) return;
+        onError?.(new Error("Transcription WebSocket connection failed"));
+        cleanup();
       };
 
       ws.onclose = () => {
@@ -3740,29 +3711,22 @@ function init(baseTransport, config) {
       sourceNode.connect(processorNode);
       processorNode.connect(audioContext.destination);
     }).catch(err => {
-      if (onError) onError(err);
+      if (stopped) return;
+      onError?.(err);
       cleanup();
     });
 
-    return {
-      stop: () => finish(),
-      abort: () => cleanup()
-    };
+    return { stop: finish };
   }
+
+  let voiceDictSession = null;
 
   function startDictation() {
     const tab = currentTab();
-    if (!tab || voiceDictSession || voiceRecorder || speakingTab()) return;
-    voiceShouldRestoreTerminalFocus = keyboardVisible && terminalInputActive;
-    if (!navigator.mediaDevices || !window.WebSocket) {
-      showToast("Realtime dictation not supported");
-      return;
-    }
+    if (!tab || activeOperation) return;
+    const restoreTerminalFocus = keyboardVisible && terminalInputActive;
     if (!sidePanel.classList.contains("active")) toggleSidePanel();
-    voiceCancelled = false;
-    voiceMode = "dict";
     spDict.classList.add("recording");
-    updateVoiceControls();
 
     let lastFragmentEndedWithSpace = true;
 
@@ -3789,174 +3753,150 @@ function init(baseTransport, config) {
       },
       onError: err => {
         showToast("Dictation: " + (err.message || err));
-        voiceReset();
       },
       onStop: () => {
         voiceDictSession = null;
-        voiceReset();
+        spDict.classList.remove("recording", "processing");
+        if (restoreTerminalFocus) focusCurrent();
       }
     });
   }
 
-  function startVoiceRecording(mode) {
-    if (mode === "dict") {
-      startDictation();
-      return;
-    }
+  function startVoiceRecording() {
     const tab = currentTab();
-    if (!tab || voiceRecorder || speakingTab()) return;
-    voiceShouldRestoreTerminalFocus = keyboardVisible && terminalInputActive;
+    if (!tab || activeOperation) return;
     if (!navigator.mediaDevices || !window.MediaRecorder) {
       showToast("Voice not supported");
       return;
     }
+    const restoreTerminalFocus = keyboardVisible && terminalInputActive;
     if (!sidePanel.classList.contains("active")) toggleSidePanel();
-    voiceCancelled = false;
-    voiceMode = mode;
-    const button = spMic;
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
-      voiceStream = stream;
+    let stream;
+    let recorder;
+
+    function stopTracks() {
+      stream?.getTracks().forEach(track => track.stop());
+      stream = null;
+    }
+
+    function finish() {
+      stopTracks();
+      endOperation(operation);
+      spMic.classList.remove("recording", "processing", "cancelling");
+      if (restoreTerminalFocus) focusCurrent();
+    }
+
+    const operation = {
+      kind: "voice",
+      stop() {
+        if (recorder?.state === "recording") recorder.stop();
+      },
+      cancel() {
+        operation.stop();
+        finish();
+        showToast("Cancelled");
+      }
+    };
+    setActiveOperation(operation);
+
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(mediaStream => {
+      if (activeOperation !== operation) {
+        mediaStream.getTracks().forEach(track => track.stop());
+        return;
+      }
+      stream = mediaStream;
       const chunks = [];
       const mimeOpts = ["audio/ogg;codecs=opus", "audio/ogg", "audio/webm;codecs=opus", "audio/webm", "audio/wav"];
       const mimeOpt = mimeOpts.find(m => MediaRecorder.isTypeSupported(m));
-      const recorder = mimeOpt ? new MediaRecorder(stream, { mimeType: mimeOpt }) : new MediaRecorder(stream);
-      voiceRecorder = recorder;
+      recorder = mimeOpt ? new MediaRecorder(stream, { mimeType: mimeOpt }) : new MediaRecorder(stream);
       recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
-      recorder.onstop = () => {
-        stream.getTracks().forEach(track => track.stop());
-        if (voiceCancelled) {
-          voiceReset();
-          showToast("Cancelled");
-          return;
-        }
-        button.classList.remove("recording");
-        button.classList.add("processing");
+      recorder.onstop = async () => {
+        if (activeOperation !== operation) return;
+        stopTracks();
+        spMic.classList.remove("recording");
+        spMic.classList.add("processing");
         showToast("Thinking...", true);
-        const mime = recorder.mimeType.split(";")[0];
-        const controller = new AbortController();
-        voiceAbort = controller;
-        const blob = new Blob(chunks, { type: mime });
-        const request = tab.transport.sendVoiceMessage(blob, mime, getAgentSettings());
-        request.then(data => {
+        operation.stop = null;
+        operation.cancel = () => {
+          operation.cancel = null;
+          setActiveOperation(operation);
+          spMic.classList.add("cancelling");
+          tab.transport.cancelAgent().catch(() => {});
+          showToast("Cancelling...", true);
+        };
+        setActiveOperation(operation);
+
+        try {
+          const mime = recorder.mimeType.split(";")[0];
+          const blob = new Blob(chunks, { type: mime });
+          const data = await tab.transport.sendVoiceMessage(blob, mime, getAgentSettings());
           if (data.error) {
-            voiceReset();
+            finish();
             showToast(data.error, false, !!data.turn_limit_reached);
             return;
           }
           tab.addAgentLog(data.response, data.commands);
           manager.renderAgentLog();
-          speakAgentReply(tab, data);
-          if (!voiceSpeaking) {
+          const reply = () => {
             const msg = data.speech || data.response;
             if (msg) showToast(msg, false, true);
             else dismissToast();
-            voiceReset();
+          };
+          if (data.speech?.trim()) {
+            finishSpokenReply = cancelled => {
+              finish();
+              if (!cancelled) reply();
+            };
+            manager.speakAgentSpeech(tab, data.speech);
+            endOperation(operation);
+          } else {
+            finish();
+            reply();
           }
-        }).catch(err => {
-          if (controller.signal.aborted) {
-            voiceReset();
-            dismissToast();
-            return;
-          }
-          voiceReset();
+        } catch (err) {
+          finishSpokenReply = null;
+          finish();
           showToast(String(err.message || err));
           console.error(err);
-        });
+        }
       };
       recorder.start();
-      button.classList.add("recording");
-      updateVoiceControls();
+      spMic.classList.add("recording");
     }).catch(err => {
-      voiceReset();
+      if (activeOperation !== operation) return;
+      finish();
       showToast("Mic: " + err.message);
     });
   }
 
   spMic.addEventListener("click", () => {
     if (micLongPressFired) return;
-    if (voiceCancelPending) {
-      return;
-    }
-    if (voiceAbort && voiceMode === "agent") {
-      voiceCancelPending = true;
-      cancelVoiceAgent();
-      updateVoiceControls();
-      showToast("Cancelling...", true);
-    } else if (voiceRecorder && voiceRecorder.state === "recording" && voiceMode === "agent") {
-      voiceRecorder.stop();
-    } else if (!voiceRecorder && !voiceAbort) {
-      startVoiceRecording("agent");
+    if (activeOperation?.kind === "voice") {
+      (activeOperation.stop || activeOperation.cancel)?.();
+    } else {
+      startVoiceRecording();
     }
   });
 
   function toggleDictation() {
     if (voiceDictSession) {
-      const s = voiceDictSession;
-      voiceDictSession = null;
       spDict.classList.remove("recording");
       spDict.classList.add("processing");
-      s.stop();
-      return;
-    }
-    if (voiceAbort && voiceMode === "dict") {
-      voiceAbort.abort();
-      voiceReset();
-      showToast("Cancelled");
-    } else if (voiceRecorder && voiceRecorder.state === "recording" && voiceMode === "dict") {
-      voiceRecorder.stop();
-    } else if (!voiceRecorder && !voiceAbort && !voiceDictSession) {
+      voiceDictSession.stop();
+    } else {
       startDictation();
     }
   }
 
-  spDict.addEventListener("click", () => {
-    toggleDictation();
-  });
+  spDict.addEventListener("click", toggleDictation);
 
   function requestVoiceCancel() {
-    if (voiceDictSession) {
-      const s = voiceDictSession;
-      voiceDictSession = null;
-      s.abort();
-      voiceReset();
-      showToast("Cancelled");
-      return true;
-    }
-    if (speakingTab()) {
-      voiceSpeaking = null;
-      manager.stopSpeech();
-      voiceReset();
-      dismissToast();
-      showToast("Cancelled");
-      return true;
-    }
-    if (voiceCancelPending) {
-      return false;
-    }
-    if (voiceRecorder && voiceRecorder.state === "recording") {
-      voiceCancelled = true;
-      voiceRecorder.stop();
-      return true;
-    }
-    if (voiceAbort) {
-      if (voiceMode === "agent") {
-        voiceCancelPending = true;
-        cancelVoiceAgent();
-        updateVoiceControls();
-        showToast("Cancelling...", true);
-        return true;
-      }
-      voiceAbort.abort();
-      voiceReset();
-      showToast("Cancelled");
-      return true;
-    }
-    return false;
+    if (!activeOperation?.cancel) return false;
+    activeOperation.cancel();
+    return true;
   }
 
-  spCancel.addEventListener("click", () => {
-    requestVoiceCancel();
-  });
+  spCancel.addEventListener("click", requestVoiceCancel);
 
   spHelp.addEventListener("click", () => helpModal.classList.add("active"));
   if (spFindPrev) spFindPrev.addEventListener("click", () => triggerFindPrev());
@@ -4390,6 +4330,7 @@ function init(baseTransport, config) {
       textInputArea.focus();
       return;
     }
+    if (activeOperation) return;
     textInputDict.classList.add("recording");
     textInputDict.textContent = "Stop";
 
@@ -4407,7 +4348,6 @@ function init(baseTransport, config) {
         textInputArea.selectionStart = textInputArea.selectionEnd = cursor;
       },
       onError: err => {
-        stopTextDict();
         showToast("Dictation: " + (err.message || err));
         textInputArea.focus();
       },
@@ -4557,6 +4497,7 @@ function init(baseTransport, config) {
       pasteEditorArea.focus();
       return;
     }
+    if (activeOperation) return;
     pasteEditorDict.classList.add("recording");
     pasteEditorDict.textContent = "Stop";
 
@@ -4574,7 +4515,6 @@ function init(baseTransport, config) {
         pasteEditorArea.selectionStart = pasteEditorArea.selectionEnd = cursor;
       },
       onError: err => {
-        stopPasteDict();
         showToast("Dictation: " + (err.message || err));
         pasteEditorArea.focus();
       },
@@ -4887,7 +4827,6 @@ function init(baseTransport, config) {
     }
     if (manager.ttsPlaying) {
       manager.stopSpeech();
-      updateVoiceControls();
       showToast("TTS stopped");
       return;
     }
@@ -5026,7 +4965,7 @@ function init(baseTransport, config) {
     }
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "a") {
       e.preventDefault();
-      startVoiceRecording("agent");
+      startVoiceRecording();
     }
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "e") {
       e.preventDefault();
