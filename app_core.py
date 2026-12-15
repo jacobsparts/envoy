@@ -1407,7 +1407,8 @@ class WorkerSession:
         self.adopted = adopted_row is not None
         self.closing = False
         self.detached = False
-        self.output_disconnected = False
+        self._output_stop = threading.Event()
+        self._output_cursor: int | None = None
         self.cols, self.rows = cols, rows
         self.cgroup_path = ""
         self.prompt_sentinel = prompt_sentinel or f"__ENVOY_PROMPT_{secrets.token_hex(6)}__"
@@ -1668,38 +1669,91 @@ class WorkerSession:
             pos = end
         return frames, bytes(view[pos:])
 
-    def _output_loop(self) -> None:
-        """Stream PTY output from the worker.
+    def _publish_output(self, frames: list[tuple[int, bytes]]) -> None:
+        with self._lock:
+            for offset, payload in frames:
+                cursor = self._output_cursor
+                if cursor is not None:
+                    skip = max(0, cursor - offset)
+                    if skip >= len(payload):
+                        continue
+                    offset += skip
+                    payload = payload[skip:]
+                    if offset > cursor:
+                        # The snapshot's retained tail did not reach the gap.
+                        # Preserve queued output, including any in-flight SSE
+                        # delivery, instead of clearing a client's buffer.
+                        print(f"envoy: session {self.sid} output replay missed "
+                              f"{offset - cursor} byte(s)", file=sys.stderr)
+                        for client in self.clients.values():
+                            if client.cursor is not None and client.cursor < offset:
+                                client.cursor = offset
+                self._append_output(payload, offset)
+                self._output_cursor = offset + len(payload)
+            self._pending_ready.notify_all()
+            deliveries = self._collect_push_payloads_locked()
+        self._dispatch_push_notifications(deliveries)
 
-        Losing this socket does NOT mean the session is over: the worker may
-        have dropped a reader that fell too far behind, and the control socket
-        is the authoritative liveness channel. Only the control loop (or the
-        exit event) marks the session dead.
-        """
-        pending = b""
-        try:
-            while True:
+    def _can_reconnect_output(self) -> bool:
+        return (self.alive and not self.closing and not self.detached
+                and not self._output_stop.is_set())
+
+    def _reconnect_output(self) -> socket.socket | None:
+        delay = 0.25
+        while self._can_reconnect_output() and not self._output_stop.wait(delay):
+            try:
+                # With the old peer closed, the PTY reader cannot move past
+                # its pending chunk. Capture bytes queued on the old socket
+                # before attaching a replacement and letting the worker run.
+                snapshot = self._call_control({"type": "snapshot"}, timeout=5)
+                tail = base64.b64decode(str(snapshot["output"]), validate=True)
+                end = snapshot["output_offset"]
+                if not isinstance(end, int) or end < len(tail):
+                    raise ValueError("invalid worker snapshot offset")
+                if not self._can_reconnect_output():
+                    return None
+                sock = registry_connect(self._socket_paths["output"], timeout=1)
+            except (OSError, RuntimeError, ValueError, KeyError):
+                delay = min(delay * 2, 4)
+                continue
+            with self._lock:
+                if not self._can_reconnect_output():
+                    sock.close()
+                    return None
+                self._output_sock = sock
+            if tail:
+                self._publish_output([(end - len(tail), tail)])
+            return sock
+        return None
+
+    def _output_loop(self) -> None:
+        """Resume output without replacing or stopping a live worker."""
+        sock = self._output_sock
+        while sock is not None and not self._output_stop.is_set():
+            pending = b""
+            reason = "EOF"
+            while not self._output_stop.is_set():
                 try:
-                    data = self._output_sock.recv(65536)
-                except OSError:
+                    data = sock.recv(65536)
+                except OSError as exc:
+                    reason = str(exc)
                     break
                 if not data:
                     break
                 frames, pending = self._split_output_frames(pending + data)
-                if not frames:
-                    continue
-                with self._lock:
-                    for offset, payload in frames:
-                        self._append_output(payload, offset)
-                    self._pending_ready.notify_all()
-                    deliveries = self._collect_push_payloads_locked()
-                self._dispatch_push_notifications(deliveries)
-        finally:
-            if not self.closing and not self.detached:
-                print(f"envoy: session {self.sid} output stream disconnected", file=sys.stderr)
-            with self._lock:
-                self.output_disconnected = True
-                self._pending_ready.notify_all()
+                if frames:
+                    self._publish_output(frames)
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+            if not self._can_reconnect_output():
+                return
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            print(f"{stamp} envoy: session {self.sid} output stream disconnected "
+                  f"({reason}); reconnecting", file=sys.stderr)
+            sock = self._reconnect_output()
 
     def _control_loop(self) -> None:
         try:
@@ -1884,7 +1938,10 @@ class WorkerSession:
             self._cleaned = True
 
     def _close_sockets(self) -> None:
-        for sock in (self._control_sock, self._input_sock, self._output_sock):
+        with self._lock:
+            self._output_stop.set()
+            sockets = (self._control_sock, self._input_sock, self._output_sock)
+        for sock in sockets:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:

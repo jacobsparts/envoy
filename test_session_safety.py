@@ -1,4 +1,5 @@
 
+import base64
 import threading, socket, time, unittest
 from unittest.mock import Mock, patch
 import app_core as a
@@ -87,6 +88,95 @@ class SafetyTests(unittest.TestCase):
         self.assertTrue(result); self.assertFalse(w.alive)
         with self.assertRaises(RuntimeError): w._call_control({'type':'status'})
         w._control_sock.close()
+
+class OutputReconnectTests(unittest.TestCase):
+    def setUp(self):
+        self.session = s = a.WorkerSession.__new__(a.WorkerSession)
+        s.sid = "test-output"
+        s.alive = True
+        s.closing = s.detached = False
+        s._lock = threading.Lock()
+        s._pending_ready = threading.Condition(s._lock)
+        s._output_stop = threading.Event()
+        s._output_cursor = None
+        s._socket_paths = {"output": "/unused/output.sock"}
+        s.clients = {"client": a.ClientState("client", "lead")}
+        s._push_callbacks = {}
+        for name in ("control", "input", "output"):
+            sock, peer = self.socket_pair()
+            setattr(s, f"_{name}_sock", sock)
+            if name == "output":
+                self.old_peer = peer
+
+    def socket_pair(self):
+        sockets = socket.socketpair()
+        for sock in sockets:
+            self.addCleanup(sock.close)
+        return sockets
+
+    def start_reader(self):
+        thread = threading.Thread(target=self.session._output_loop, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(self.session._close_sockets)
+        return thread
+
+    def wait_for_cursor(self, offset):
+        s = self.session
+        with s._pending_ready:
+            self.assertTrue(s._pending_ready.wait_for(
+                lambda: s._output_cursor == offset, timeout=3))
+
+    def test_output_eof_replays_missing_bytes_and_resumes_without_duplicates(self):
+        s = self.session
+        replacement, peer = self.socket_pair()
+        s._call_control = Mock(return_value={
+            "output": base64.b64encode(b"abcdef").decode("ascii"),
+            "output_offset": 6,
+        })
+        with patch.object(a, "registry_connect", side_effect=[
+            ConnectionRefusedError(), replacement,
+        ]) as connect:
+            self.start_reader()
+            self.old_peer.sendall(a.encode_output_frame(0, b"abc"))
+            self.wait_for_cursor(3)
+            self.old_peer.sendall(a.encode_output_frame(3, b"def")[:-1])
+            self.old_peer.close()
+            peer.sendall(a.encode_output_frame(3, b"def") +
+                         a.encode_output_frame(6, b"ghi"))
+            self.wait_for_cursor(9)
+            self.assertEqual(connect.call_count, 2)
+        with s._lock:
+            self.assertEqual(bytes(s.clients["client"].output), b"abcdefghi")
+            self.assertTrue(s.alive)
+            self.assertFalse(s.closing)
+        s._call_control.assert_called_with({"type": "snapshot"}, timeout=5)
+
+    def test_shutdown_does_not_install_replacement_socket_in_flight(self):
+        s = self.session
+        replacement, _ = self.socket_pair()
+        s._call_control = Mock(return_value={"output": "", "output_offset": 0})
+        connecting = threading.Event()
+        allow_connect = threading.Event()
+
+        def connect(*args, **kwargs):
+            connecting.set()
+            allow_connect.wait(3)
+            return replacement
+
+        with patch.object(a, "registry_connect", side_effect=connect):
+            thread = self.start_reader()
+            try:
+                self.old_peer.close()
+                self.assertTrue(connecting.wait(3))
+                s._close_sockets()
+            finally:
+                allow_connect.set()
+            thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertIsNot(s._output_sock, replacement)
+            self.assertEqual(replacement.fileno(), -1)
+
 
 if __name__ == "__main__":
     unittest.main()
